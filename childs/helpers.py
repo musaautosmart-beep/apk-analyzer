@@ -1,6 +1,7 @@
 import hashlib
-import json
 import re
+import shlex
+import shutil
 import subprocess
 import zipfile
 from pathlib import Path
@@ -48,18 +49,34 @@ def write_text(path, text):
 # RUN COMMAND
 # ============================================================
 
+def _as_args(command):
+    """
+    Commands are passed as argument lists and never through a shell, so a
+    crafted APK filename (e.g. 'x"; rm -rf ~; ".apk') cannot inject commands.
+    """
+    if isinstance(command, str):
+        command = shlex.split(command)
+    command = list(map(str, command))
+    # On Windows, tools like jadx/apktool are .bat wrappers: resolve them.
+    resolved = shutil.which(command[0])
+    if resolved:
+        command[0] = resolved
+    return command
+
+
 def run_command(command, title):
+    args = _as_args(command)
+
     print()
     print("=" * 70)
     print(title)
     print("=" * 70)
-    print(command)
+    print(shlex.join(args))
     print()
 
     try:
         result = subprocess.run(
-            command,
-            shell=True,
+            args,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -97,8 +114,7 @@ def run_command_capture(command, cwd=None):
     try:
 
         result = subprocess.run(
-            command,
-            shell=True,
+            _as_args(command),
             cwd=cwd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -123,6 +139,8 @@ def run_command_capture(command, cwd=None):
 # APK EXTRACTION
 # ============================================================
 
+MAX_EXTRACT_BYTES = 4 * 1024 * 1024 * 1024
+
 def extract_apk(apk_path, files_dir):
     """
     Extract APK ZIP archive.
@@ -143,7 +161,6 @@ def extract_apk(apk_path, files_dir):
         )
 
     if files_dir.exists():
-        import shutil
         shutil.rmtree(files_dir)
 
     files_dir.mkdir(
@@ -151,14 +168,25 @@ def extract_apk(apk_path, files_dir):
         exist_ok=True
     )
 
+    root = files_dir.resolve()
+
     with zipfile.ZipFile(
         apk_path,
         "r"
     ) as archive:
 
-        archive.extractall(
-            files_dir
-        )
+        total = sum(i.file_size for i in archive.infolist())
+        if total > MAX_EXTRACT_BYTES:
+            raise ValueError(
+                f"APK expands to {total:,} bytes; refusing to extract (possible zip bomb)."
+            )
+
+        for info in archive.infolist():
+            target = (files_dir / info.filename).resolve()
+            if root != target and root not in target.parents:
+                print("[!] Skipping unsafe path:", info.filename)
+                continue
+            archive.extract(info, files_dir)
 
     print("[+] Extraction complete.")
 

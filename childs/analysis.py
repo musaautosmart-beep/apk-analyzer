@@ -1916,8 +1916,9 @@ def _run_flutter_validation(project_dir):
 
     outputs = []
 
-    for command in ("flutter pub get", "flutter analyze"):
+    for command in (["flutter", "pub", "get"], ["flutter", "analyze"]):
         code, output = run_command_capture(command, cwd=project_dir)
+        command = " ".join(command)
         outputs.append(
             f"$ {command}\nreturncode: {code}\n{output}\n"
         )
@@ -3082,7 +3083,7 @@ def run_jadx(
     )
 
     code = run_command(
-        f'jadx -d "{java_source_dir}" "{apk_path}"',
+        ["jadx", "-d", java_source_dir, apk_path],
         "JADX JAVA / KOTLIN ANALYSIS"
     )
 
@@ -3127,7 +3128,7 @@ def run_apktool(
     )
 
     code = run_command(
-        f'apktool d -f -o "{decoded_dir}" "{apk_path}"',
+        ["apktool", "d", "-f", "-o", decoded_dir, apk_path],
         "APKTOOL RESOURCE ANALYSIS"
     )
 

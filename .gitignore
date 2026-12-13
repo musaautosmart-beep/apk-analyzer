@@ -182,3 +182,9 @@ cython_debug/
 a.apk
 /old
 /output
+
+# Generated desktop icons
+desktop/assets/
+
+# Private launch notes (LinkedIn draft etc.), not part of the repository
+release-prep/

@@ -1,0 +1,5 @@
+# The scanner engine, CLI and local web app use only the Python standard library.
+# Nothing to install: Python 3.9+ is enough.
+#
+#   Desktop build:  pip install -r requirements-desktop.txt
+#   Development:    pip install -r requirements-dev.txt

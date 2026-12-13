@@ -550,6 +550,41 @@ def main():
     _ = sensitive_findings
 
     # ========================================================
+    # 6B. SECURITY SCAN (apkscan engine: DEX, native, manifest)
+    # ========================================================
+
+    print_section(
+        "6B. SECURITY SCAN"
+    )
+
+    try:
+
+        import json
+        from apkscan import scan_apk
+
+        security = scan_apk(apk_path)
+
+        OUTPUT.mkdir(parents=True, exist_ok=True)
+        with open(OUTPUT / "security_report.json", "w", encoding="utf-8") as f:
+            json.dump(security, f, indent=2)
+
+        print(
+            f"[+] Score {security['score']}/100 (grade {security['grade']}): "
+            f"{security['verdict']}"
+        )
+
+        for finding in security["findings"]:
+            if finding["severity"] in ("critical", "high", "medium"):
+                print(f"    [{finding['severity'].upper()}] {finding['title']}")
+
+        print("[+] Full report:", OUTPUT / "security_report.json")
+
+    except Exception as e:
+
+        print("[!] Security scan failed:")
+        print("    ", e)
+
+    # ========================================================
     # 7. NATIVE LIBRARIES
     # ========================================================
 

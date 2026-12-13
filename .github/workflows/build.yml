@@ -1,0 +1,188 @@
+# Tests every push/PR. Builds the desktop apps on every push to main (downloadable
+# as workflow artifacts). Pushing a tag like v1.0.0 creates a DRAFT GitHub Release
+# with all downloads, SHA-256 checksums and build provenance; a maintainer reviews
+# and publishes it manually.
+#
+# Uses only free, standard GitHub-hosted runners.
+
+name: test-build-release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, py${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, python: "3.9" }       # oldest supported Python
+          - { os: ubuntu-latest, python: "3.13" }
+          - { os: windows-latest, python: "3.13" }
+          - { os: macos-latest, python: "3.13" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pytest -q tests
+
+  desktop:
+    name: desktop (${{ matrix.label }})
+    needs: test
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, label: windows-x64 }
+          - { os: macos-latest, label: macos-arm64 }     # Apple Silicon
+          - { os: macos-15-intel, label: macos-x64 }     # Intel
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: x64
+        if: runner.os == 'Windows'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+        if: runner.os != 'Windows'
+      - run: python -m pip install -r requirements-desktop.txt
+      - name: Install Inno Setup
+        if: runner.os == 'Windows'
+        run: choco install innosetup --no-progress -y
+      - run: python desktop/build.py
+
+      - name: Smoke test the frozen app (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          "dist/${{ matrix.label }}/APK Security Scanner.app/Contents/MacOS/APK Security Scanner" --self-test tests/fixtures/vulnerable.apk
+          file "dist/${{ matrix.label }}/APK Security Scanner.app/Contents/MacOS/APK Security Scanner"
+      - name: Smoke test the frozen apps (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($exe in @("dist\windows-portable\APK Security Scanner.exe", "dist\windows-installer\APK Security Scanner\APK Security Scanner.exe")) {
+            $p = Start-Process -FilePath $exe -ArgumentList '--self-test', 'tests\fixtures\vulnerable.apk' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "$exe self-test failed ($($p.ExitCode))" }
+          }
+          if (-not (Test-Path dist\release\*-setup.exe)) { throw "installer was not built" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.label }}
+          path: dist/release/*
+          if-no-files-found: error
+
+  local-web:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python packaging/make_local_web_zip.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: local-web
+          path: dist/release/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [desktop, local-web]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # create the draft release
+      id-token: write        # build provenance (Sigstore)
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check tag matches the app version
+        run: |
+          version=$(python3 -c "import apkscan; print(apkscan.__version__)")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match apkscan.__version__ ($version)"; exit 1
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: SHA-256 checksums
+        working-directory: release
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Build provenance attestation
+        # Free for public repositories (private repos need GitHub Enterprise Cloud).
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release/*
+
+      - name: Release notes from CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            $0 ~ "^## \\[" v "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          cat >> notes.md <<'NOTES'
+
+          ## Downloads
+
+          | Platform | File |
+          |---|---|
+          | Windows 10/11 (x64): installer | `*-windows-x64-setup.exe` |
+          | Windows 10/11 (x64): portable, no install | `*-windows-x64-portable.exe` |
+          | macOS, Apple Silicon (M1–M4) | `*-macos-arm64.dmg` (or `.zip`) |
+          | macOS, Intel | `*-macos-x64.dmg` (or `.zip`) |
+          | Local web app (needs Python 3.9+) | `*-local-web.zip` |
+
+          The apps are **not code-signed yet**, so Windows SmartScreen and macOS Gatekeeper will
+          ask you to confirm the first launch. See the
+          [installation guide](https://github.com/${{ github.repository }}/blob/main/docs/INSTALL.md).
+
+          Verify your download: compare its SHA-256 with `SHA256SUMS.txt`, or check its provenance with
+          `gh attestation verify <file> --repo ${{ github.repository }}`.
+          NOTES
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "APK Security Scanner $GITHUB_REF_NAME" --notes-file notes.md
